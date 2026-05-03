@@ -111,5 +111,10 @@ RECONNECT_MAX_RETRIES = 30
 DEFAULT_LOCATION = {"lat": 25.0375, "lng": 121.5637}
 
 # Server
+# Bind to all interfaces so the phone-control feature on the same WiFi
+# can reach the backend. LAN attackers are blocked at the application
+# layer by services/desktop_auth.DesktopAuthMiddleware (token gate) and
+# api/phone_control._check_token (PIN+token gate); only loopback
+# requests bypass auth.
 API_HOST = "0.0.0.0"
 API_PORT = 8777

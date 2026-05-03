@@ -7,8 +7,14 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules, copy_metada
 # pymobiledevice3 has a LOT of dynamic imports — collect everything
 pmd_datas, pmd_binaries, pmd_hiddenimports = collect_all('pymobiledevice3')
 
-# pytun_pmd3 ships wintun.dll as a data file that ctypes loads at runtime
-pytun_datas, pytun_binaries, pytun_hidden = collect_all('pytun_pmd3')
+# pytun_pmd3 ships wintun.dll for Windows only; on macOS pymobiledevice3
+# uses the kernel's built-in utun driver and pytun_pmd3 may not even be
+# installed. Wrap in a try/except so a clean macOS build environment
+# (where pip didn't pull pytun_pmd3) still produces a backend.
+try:
+    pytun_datas, pytun_binaries, pytun_hidden = collect_all('pytun_pmd3')
+except Exception:
+    pytun_datas, pytun_binaries, pytun_hidden = [], [], []
 
 # developer_disk_image is an indirect dependency of pymobiledevice3 (imported
 # at the top of services/mobile_image_mounter.py). PyInstaller doesn't pick

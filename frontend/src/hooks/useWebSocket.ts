@@ -1,11 +1,21 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
+import { ensureDesktopToken, getDesktopToken } from '../services/api'
 
 export interface WsMessage {
   type: string
   data: any
 }
 
-const WS_URL = 'ws://127.0.0.1:8777/ws/status'
+const WS_BASE = 'ws://127.0.0.1:8777/ws/status'
+
+// Browsers cannot attach custom headers to a WebSocket handshake, so we
+// pass the desktop token as a `?t=` query param. The backend accepts
+// loopback without a token, so the param is only mandatory if the
+// renderer is reaching across the LAN (which the bundled UI never does).
+function buildWsUrl(): string {
+  const t = getDesktopToken()
+  return t ? `${WS_BASE}?t=${encodeURIComponent(t)}` : WS_BASE
+}
 const RECONNECT_INTERVAL = 3000
 const MAX_RECONNECT_INTERVAL = 30000
 
@@ -37,12 +47,18 @@ export function useWebSocket() {
     }
   }, [])
 
-  const connect = useCallback(() => {
+  const connect = useCallback(async () => {
     if (!mountedRef.current) return
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return
 
+    // Make sure the desktop token has been loaded before opening the
+    // socket — the WS handshake is one-shot, we can't add the param
+    // mid-flight.
+    try { await ensureDesktopToken() } catch { /* fall through; loopback still works without */ }
+    if (!mountedRef.current) return
+
     try {
-      const ws = new WebSocket(WS_URL)
+      const ws = new WebSocket(buildWsUrl())
       wsRef.current = ws
 
       ws.onopen = () => {

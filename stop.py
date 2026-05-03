@@ -1,27 +1,32 @@
 """
-LocWarp 一鍵停止
+LocWarp 一鍵停止 (macOS 版)
 """
 
-import os
 import subprocess
+
+
+def kill_port(port):
+    try:
+        result = subprocess.run(
+            ["lsof", "-ti", f"tcp:{port}", "-sTCP:LISTEN"],
+            capture_output=True, text=True,
+        )
+        for pid in result.stdout.strip().splitlines():
+            pid = pid.strip()
+            if pid:
+                subprocess.run(
+                    ["kill", "-9", pid],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+    except FileNotFoundError:
+        pass
 
 
 def main():
     print("  正在停止 LocWarp...")
-
-    if os.name == "nt":
-        for port in [8777, 5173]:
-            result = subprocess.run(
-                f'netstat -ano | findstr ":{port}" | findstr "LISTENING"',
-                capture_output=True, text=True, shell=True,
-            )
-            for line in result.stdout.strip().splitlines():
-                parts = line.split()
-                if parts:
-                    pid = parts[-1]
-                    subprocess.run(f"taskkill /pid {pid} /f", shell=True,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
+    for port in [8777, 5173]:
+        kill_port(port)
     print("  LocWarp 已停止。")
 
 

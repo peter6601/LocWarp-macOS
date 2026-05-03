@@ -6,9 +6,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
+
+from services.desktop_auth import get_desktop_token
 
 router = APIRouter(prefix="/api/system", tags=["system"])
+
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
 logger = logging.getLogger(__name__)
 
@@ -74,3 +78,18 @@ async def open_log_folder():
         raise HTTPException(status_code=500, detail={"code": "open_log_failed",
                                                      "message": f"無法開啟資料夾:{exc}"})
     return {"status": "opened", "path": str(log_dir)}
+
+
+@router.get("/desktop-token")
+async def desktop_token(request: Request):
+    """Localhost-only: returns the desktop auth token so the bundled UI
+    (Electron) can fetch it via HTTP at startup instead of reading the
+    token file directly. LAN clients are rejected with 403.
+    """
+    host = (request.client.host if request.client else "") or ""
+    if host not in _LOOPBACK_HOSTS:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "loopback_only", "message": "Endpoint reachable from loopback only"},
+        )
+    return {"token": get_desktop_token()}

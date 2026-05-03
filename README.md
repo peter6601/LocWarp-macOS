@@ -1,6 +1,8 @@
-# LocWarp
+# LocWarp (macOS)
 
-**iOS 虛擬定位模擬器**, 在 Windows 上控制 iPhone 的 GPS 定位,支援直接跳點、導航、路線循環、多點停留、隨機漫步、搖桿操作等模擬模式,可經由 USB 或 WiFi 連線。
+> **本專案源自 [keezxc1223/locwarp](https://github.com/keezxc1223/locwarp/releases),改寫為 macOS 版。** 原專案為 Windows 平台,本 fork 將 Windows 專屬部分(PowerShell 定位、wintun.dll、NSIS 安裝器、admin elevation、netstat/taskkill)替換為 macOS 對應(CoreLocationCLI、utun、DMG、sudo、lsof/kill),並補上桌面 token 認證 + CORS 收緊 + WebSocket 鑑權 + UDID log 遮罩等資安強化。原作者授權為 MIT,本 fork 沿用同樣的 MIT License。
+
+**iOS 虛擬定位模擬器** (macOS 版),在 Mac 上控制 iPhone 的 GPS 定位,支援直接跳點、導航、路線循環、多點停留、隨機漫步、搖桿操作等模擬模式,可經由 USB 或 WiFi 連線。
 
 <p align="right">
   <a href="README.md"><img alt="繁體中文" src="https://img.shields.io/badge/繁體中文-active-2d3748?style=flat-square"></a>
@@ -44,7 +46,12 @@ TB1i7pEcifAeh8oDLLZFqiRVrpUaZmmDAn
 > - 若遇到問題,歡迎至 [Issues](https://github.com/keezxc1223/locwarp/issues) 提交完整環境資訊與日誌,以協助定位與改善;
 > - 本專案不保證永續維護,亦不承擔因使用本工具所生之任何責任。
 
-> ### 系統需求
+> ### 系統需求 (Mac 端)
+>
+> - macOS 12 Monterey 以上(Apple Silicon 與 Intel 均可)
+> - 需要 sudo 權限以建立 RSD tunnel(雙擊 `LocWarp.command` 會自動提示)
+>
+> ### 系統需求 (iPhone 端)
 >
 > **LocWarp 自 v0.1.49 起僅支援 iOS / iPadOS 17 以上的裝置。**
 >
@@ -317,21 +324,38 @@ TB1i7pEcifAeh8oDLLZFqiRVrpUaZmmDAn
 
 ---
 
+## 資安強化(macOS 移植時順便修掉)
+
+Windows 版的 backend 對 LAN 完全敞開——同 WiFi 任何裝置只要掃到 `:8777` 就能直接 teleport 你的 iPhone。macOS 移植版加了三層防線:
+
+| 防線 | 內容 | 影響的功能 |
+| --- | --- | --- |
+| **桌面 token 認證** | 啟動時生成 64-hex token 存到 `~/.locwarp/desktop_token`(chmod 0600);所有 API + WebSocket 必須帶 `X-LocWarp-Desktop-Token` header(或 `?t=` query param)。loopback 請求(127.0.0.1)豁免,讓本機 UI 不需要先 fetch token | 所有 device-control API |
+| **CORS 白名單** | 從 `allow_origins=["*"]` 收緊成只允許 `localhost:5173` / `127.0.0.1:5173` / `localhost:8777` / `127.0.0.1:8777` | 防止任意網站偷打你的 backend |
+| **UDID log 遮罩** | 所有 log 把 UDID 自動截成前 8 碼 + `…`(在 root logger 加 `RegexFilter`) | 防止 `~/.locwarp/logs/backend.log` 被 grep 出裝置序號 |
+
+**手機操控功能(README 上的「手機網頁操控」)依然 100% work**:phone routes(`/phone`, `/api/phone/*`)被 middleware 跳過,因為它們已經有自己的 6 位數 PIN + 32-hex token 認證(看 `backend/api/phone_control.py`)。後端依然 bind `0.0.0.0`,讓手機在同 WiFi 能連到。
+
+詳細實作見 [`backend/services/desktop_auth.py`](backend/services/desktop_auth.py) 與 [`backend/main.py`](backend/main.py) 的 logging filter。
+
+---
+
 ## 開發環境
 
 ### 先決條件
 
-- Windows 10 / 11
-- Python **3.13**(backend + WiFi tunnel 共用)
-- Node.js 18+
-- iPhone 已透過 iTunes / Apple Devices 配對過這台電腦
+- macOS 12+(Apple Silicon / Intel)
+- Python **3.13**(`brew install python@3.13` 或 [python.org](https://www.python.org/downloads/macos/))
+- Node.js 18+(`brew install node`)
+- iPhone 已透過此 Mac 信任配對(連 USB 後在 iPhone 上點「信任」一次)
 - iOS 16+ 需開啟「開發人員模式」
+- (可選) `brew install corelocationcli` — 給「定位 Mac 目前位置」按鈕用,沒裝會自動退回 IP 定位
 
 ### 首次設置
 
 ```bash
 # 1. 後端依賴(含 WiFi tunnel)
-py -3.13 -m pip install -r backend/requirements.txt
+python3 -m pip install -r backend/requirements.txt
 
 # 2. 前端依賴
 cd frontend
@@ -340,18 +364,20 @@ npm install
 
 ### 啟動(開發模式)
 
-雙擊 `LocWarp.bat`, 會自動提權並呼叫 `start.py`,同時啟動:
+雙擊 `LocWarp.command`,會在 Terminal 開啟並用 `sudo` 重啟自己(輸入密碼或 Touch ID),然後執行 `start.py` 同時啟動:
 - backend(`:8777`)
 - Vite dev server(`:5173`)
-- Electron(載入 dev server)
+- 預設瀏覽器自動開啟 http://localhost:5173
+
+> Electron 殼層在打包後才會啟動;開發模式下直接用瀏覽器跑 React,熱重載更快。
 
 或手動:
 
 ```bash
-# 終端 1, backend
-cd backend && py -3.13 main.py
+# 終端 1, backend (iOS 17+ tunnel 需 sudo)
+cd backend && sudo python3 main.py
 
-# 終端 2, 前端 + Electron
+# 終端 2, 前端 (Vite + Electron)
 cd frontend && npm run start
 ```
 
@@ -362,22 +388,24 @@ cd frontend && npm run start
 ### 一次性安裝打包工具
 
 ```bash
-py -3.13 -m pip install pyinstaller
+python3 -m pip install pyinstaller
 cd frontend && npm install -D electron-builder
 ```
 
 ### 一鍵建置
 
 ```bash
-build-installer.bat
+./build-installer.sh
 ```
 
 依序執行:
-1. **PyInstaller(3.13)** 編譯 backend(含 WiFi tunnel)→ `dist-py/locwarp-backend/`
+1. **PyInstaller(Python 3.13)** 編譯 backend → `dist-py/locwarp-backend/`
 2. **Vite** 建置前端 → `frontend/dist/`
-3. **electron-builder** 產出 NSIS 安裝檔 → `frontend/release/LocWarp Setup X.Y.Z.exe`(~110 MB)
+3. **electron-builder** 產出 macOS DMG → `frontend/release/LocWarp-X.Y.Z-{arm64|x64}.dmg`
 
-產物為單一 exe,使用者無需安裝 Python / Node / 任何套件。
+產物為 DMG (universal arm64 + x64),使用者拖進 `/Applications` 即可,無需安裝 Python / Node。
+
+> **未簽章/未公證提示**:本專案沒有 Apple Developer ID。安裝後第一次啟動會被 Gatekeeper 擋下,請在「系統設定 → 隱私權與安全性 → 允許 LocWarp 開啟」按一次允許,或先用 `xattr -dr com.apple.quarantine /Applications/LocWarp.app` 移除 quarantine 屬性。
 
 ---
 
@@ -385,29 +413,23 @@ build-installer.bat
 
 **[下載安裝檔](https://github.com/keezxc1223/locwarp/releases)**
 
-使用安裝檔的使用者需要以下四項前置:
+使用安裝檔的使用者需要以下三項前置:
 
-### 1. 安裝 Apple USB driver
+### 1. USB driver(macOS 內建,無需另裝)
 
-Windows 需要 Apple 的 USB driver 才能與 iPhone 溝通。下列兩種方式**擇一**即可:
-
-- **傳統桌面版 iTunes**: [iTunes for Windows (64-bit)](https://secure-appldnld.apple.com/itunes12/047-76416-20260302-fefe4356-211d-4da1-8bc4-058eb36ea803/iTunes64Setup.exe)
-- **Microsoft Store 的 iTunes**: [商店頁面](https://apps.microsoft.com/detail/9pb2mz1zmb1s)
-- **Microsoft Store 的「Apple Devices」**(iTunes 兩個版本都不行時的備案): [商店頁面](https://apps.microsoft.com/detail/9np83lwlpz9k?hl=zh-TW&gl=TW)
-
-> **補充:** 三種擇一即可,裝一個就好。多數用戶裝桌面版 iTunes 就能用;若 iTunes(桌面版或 Microsoft Store 版)都抓不到 iPhone,社群回報改裝 **Apple Devices** 可以成功。
+macOS 內建 `usbmuxd`,接上 iPhone 即可被偵測,不需要 iTunes / Apple Devices。
 
 ### 2. USB 連接並信任此電腦
 
 首次使用前,用 USB 線接上 iPhone,iPhone 會跳「要信任這部電腦嗎?」,點 **信任** 並輸入密碼。這會產生 pair record,後續 LocWarp 才能與裝置通訊。
 
-### 3. 開啟開發人員模式(iOS 16+)
+### 2.1 開啟開發人員模式(iOS 16+)
 
 iPhone 上:**設定 → 隱私權與安全性 → 開發者模式 → 開啟**
 
 開啟後裝置會要求重啟。重啟後會再次確認「啟用開發者模式?」,點啟用。
 
-### 4. WiFi Tunnel(選用)
+### 3. WiFi Tunnel(選用)
 
 若要拔掉 USB 改走無線連線:
 - iPhone 與電腦必須在**同一個 WiFi 網段**
@@ -432,7 +454,7 @@ iPhone 上:**設定 → 隱私權與安全性 → 開發者模式 → 開啟**
 
 ---
 
-安裝後桌面/開始選單出現 **LocWarp** 捷徑。開啟時會要求管理員權限(WiFi tunnel 建 TUN 介面必需)。
+安裝後 `/Applications/LocWarp.app` 即可從 Launchpad / Spotlight 開啟。WiFi tunnel 建 utun 介面需要 root,首次啟動會跳 sudo 授權提示。
 
 ---
 
@@ -466,10 +488,10 @@ locwarp/
 │   ├── build/icon.ico       # App icon
 │   └── package.json         # electron-builder config
 │
-├── start.py                 # Dev launcher (used by LocWarp.bat)
+├── start.py                 # Dev launcher (used by LocWarp.command)
 ├── stop.py
-├── LocWarp.bat              # Dev entry (auto-elevates)
-└── build-installer.bat      # Build installer (one-shot)
+├── LocWarp.command          # Dev entry (sudo re-exec for utun)
+└── build-installer.sh       # Build DMG (one-shot)
 ```
 
 ---
@@ -478,7 +500,10 @@ locwarp/
 
 | 症狀 | 可能原因 / 解法 |
 | --- | --- |
-| Tunnel 啟動後 backend 連不上 | 確認以系統管理員身份啟動 |
+| Tunnel 啟動後 backend 連不上 | 確認以 sudo 啟動(雙擊 `LocWarp.command` 會自動處理) |
+| 啟動 app 跳「來自身份不明的開發者」 | 系統設定 → 隱私權與安全性 → 點「仍要打開」;或 `xattr -dr com.apple.quarantine /Applications/LocWarp.app` |
+| API 回 `desktop_auth_required` (401) | 桌面 token 沒被前端讀到。重啟 app 一次;或檢查 `~/.locwarp/desktop_token` 是否存在 |
+| 「定位 Mac 目前位置」按鈕只能用 IP 抓 | 安裝原生 CoreLocation CLI:`brew install corelocationcli` 後重啟 app |
 | `No such service: com.apple.instruments.dtservicehub` (iOS 17+/26) / LocWarp 跳「iPhone 上未偵測到 DDI」 | v0.2.58 起 LocWarp 不再自動掛 DDI,請用下列任一工具幫 iPhone 掛一次 DDI 後再回來使用:Xcode、愛思助手、3uTools、pymobiledevice3 CLI。也可先「設定 → 隱私權與安全性 → **開發者模式** 關閉,重開機,再次開啟」,然後用上述工具重新掛一次。 |
 | **開發者模式未顯示**(iOS 16+) | v0.2.61 起,LocWarp 連線後在狀態列會出現「**顯示開發者模式選項**」按鈕,點下去 iPhone 設定裡就會出現開發者模式(不用側載 IPA)。若按鈕失敗或想手動處理,可參考下方 [附錄:iPhone 開啟開發者模式(Windows 流程)](#附錄iphone-開啟開發者模式windows-流程) 的側載方式作為備援。 |
 

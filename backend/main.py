@@ -19,6 +19,45 @@ from services.reconnect import ReconnectManager
 # Configure logging — console + rotating file in ~/.locwarp/logs/
 _log_fmt = "%(asctime)s [%(name)s] %(levelname)s: %(message)s"
 _log_dir = Path.home() / ".locwarp" / "logs"
+
+
+# UDIDs are device identifiers (≈ device serial); writing them to a
+# disk log file at INFO level for hours of usage is a privacy leak. We
+# redact them in-flight via a logging filter so every existing
+# `logger.info("... %s ...", udid)` call site is masked without
+# touching the call sites.
+import re
+
+_UDID_PATTERNS = [
+    # Modern Apple format: 8-hex + dash + 16-hex
+    re.compile(r"\b([0-9A-Fa-f]{8})-([0-9A-Fa-f]{16})\b"),
+    # Legacy 40-char hex
+    re.compile(r"\b([0-9A-Fa-f]{8})([0-9A-Fa-f]{32})\b"),
+]
+
+
+def _redact_udids(text: str) -> str:
+    if not isinstance(text, str):
+        return text
+    for pat in _UDID_PATTERNS:
+        text = pat.sub(lambda m: m.group(1) + "…", text)
+    return text
+
+
+class _UdidRedactFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if record.args:
+                record.args = tuple(
+                    _redact_udids(a) if isinstance(a, str) else a for a in record.args
+                )
+            if isinstance(record.msg, str):
+                record.msg = _redact_udids(record.msg)
+        except Exception:
+            pass
+        return True
+
+
 try:
     _log_dir.mkdir(parents=True, exist_ok=True)
     _file_handler = RotatingFileHandler(
@@ -32,6 +71,11 @@ try:
     _handlers = [logging.StreamHandler(), _file_handler]
 except Exception:
     _handlers = [logging.StreamHandler()]
+
+_redact = _UdidRedactFilter()
+for _h in _handlers:
+    _h.addFilter(_redact)
+
 logging.basicConfig(level=logging.INFO, format=_log_fmt, handlers=_handlers, force=True)
 logger = logging.getLogger("locwarp")
 
@@ -576,13 +620,27 @@ async def lifespan(application: FastAPI):
 
 app = FastAPI(title="LocWarp", version="0.1.0", description="iOS Virtual Location Simulator", lifespan=lifespan)
 
+# CORS: restricted to the desktop UI's known origins. The native phone
+# UI is served from the backend itself (same-origin, no CORS needed),
+# so we don't need to allow LAN origins here.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:8777",
+        "http://127.0.0.1:8777",
+    ],
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
+    allow_headers=["Content-Type", "X-LocWarp-Desktop-Token", "X-LocWarp-Token"],
 )
+
+# Desktop token gate: blocks LAN attackers from the device-control API
+# while keeping loopback (the desktop UI) and phone routes (own PIN) open.
+from services.desktop_auth import DesktopAuthMiddleware, TOKEN_FILE
+app.add_middleware(DesktopAuthMiddleware)
+logger.info("Desktop auth token file: %s", TOKEN_FILE)
 
 # Register routers
 from api.device import router as device_router

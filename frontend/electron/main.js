@@ -1,46 +1,71 @@
 const { app, BrowserWindow, Menu, shell, ipcMain } = require('electron')
 const path = require('path')
-const { spawn } = require('child_process')
+const fs = require('fs')
+const os = require('os')
+const { spawn, spawnSync } = require('child_process')
 const http = require('http')
 
-// Locate-PC over IPC: shells out to PowerShell + System.Device.Location
-// (the Windows Location API). This taps Windows' built-in Wi-Fi
-// positioning + GPS without needing a Google API key (which Electron's
-// navigator.geolocation requires) or any third-party HTTP service.
-// Accuracy in urban areas is typically 30-100m; rural ~500m.
-const LOCATE_PS_SCRIPT = `
-$ErrorActionPreference = 'Stop'
-try {
-  Add-Type -AssemblyName System.Device
-  $watcher = New-Object System.Device.Location.GeoCoordinateWatcher([System.Device.Location.GeoPositionAccuracy]::High)
-  $watcher.Start()
-  $deadline = (Get-Date).AddSeconds(15)
-  while ((Get-Date) -lt $deadline) {
-    if ($watcher.Permission -eq 'Denied') { Write-Output 'DENIED'; exit 0 }
-    if ($watcher.Status -eq 'Ready' -and -not $watcher.Position.Location.IsUnknown) { break }
-    Start-Sleep -Milliseconds 200
-  }
-  if ($watcher.Permission -eq 'Denied') { Write-Output 'DENIED'; exit 0 }
-  $loc = $watcher.Position.Location
-  if ($loc.IsUnknown) { Write-Output ('NODATA,status=' + $watcher.Status); exit 0 }
-  Write-Output ('OK,' + $loc.Latitude + ',' + $loc.Longitude + ',' + $loc.HorizontalAccuracy)
-  $watcher.Stop()
-} catch {
-  Write-Output ('ERROR,' + $_.Exception.Message)
-}
-`
+// ── Locate-PC over IPC (macOS) ──────────────────────────────────────
+//
+// Windows-only PowerShell + System.Device.Location was removed during
+// the macOS port. macOS exposes Wi-Fi positioning via CoreLocation,
+// but a sandboxed CLI cannot trigger the user-consent dialog without
+// being inside an .app bundle with the right Info.plist. We try in
+// order:
+//   1. CoreLocationCLI (https://github.com/fulldecent/corelocationcli),
+//      if the user has installed it via brew. Returns lat,lng,accuracy.
+//   2. IP geolocation fallback chain (ipwho.is → ipapi.co →
+//      freeipapi.com), same as the Windows build.
+const tryCoreLocationCLI = () => {
+  return new Promise((resolve) => {
+    const candidates = [
+      '/opt/homebrew/bin/CoreLocationCLI',
+      '/usr/local/bin/CoreLocationCLI',
+      'CoreLocationCLI',
+    ]
+    const bin = candidates.find((p) => {
+      try { return p === 'CoreLocationCLI' || fs.existsSync(p) } catch { return false }
+    })
+    if (!bin) return resolve({ ok: false, code: 'NOT_INSTALLED' })
 
-// Run an HTTPS GET from the Electron main process (no renderer CORS,
-// no Content-Security-Policy block) and return the parsed JSON. Used
-// by the IP-geolocation fallback chain inside the locate-pc handler.
+    let settled = false
+    const finish = (payload) => { if (!settled) { settled = true; resolve(payload) } }
+    let child
+    try {
+      // -once: print one fix and exit. -format makes parsing trivial.
+      child = spawn(bin, ['-once', '-format', '%latitude,%longitude,%horizontalAccuracy'])
+    } catch (e) {
+      return finish({ ok: false, code: 'SPAWN_FAILED', message: e.message })
+    }
+    let out = ''
+    child.stdout.on('data', (d) => { out += d.toString('utf8') })
+    child.stderr.on('data', (d) => console.error('[locate-pc] CoreLocationCLI stderr:', d.toString('utf8')))
+    child.on('error', (e) => finish({ ok: false, code: 'SPAWN_FAILED', message: e.message }))
+    child.on('exit', () => {
+      const line = out.trim().split('\n').pop() || ''
+      const parts = line.split(',')
+      if (parts.length >= 2) {
+        const lat = parseFloat(parts[0])
+        const lng = parseFloat(parts[1])
+        const acc = parseFloat(parts[2])
+        if (Number.isFinite(lat) && Number.isFinite(lng)) {
+          return finish({ ok: true, lat, lng, accuracy: Number.isFinite(acc) ? acc : 100 })
+        }
+      }
+      finish({ ok: false, code: 'NODATA', message: line.slice(0, 200) || 'no output' })
+    })
+    setTimeout(() => {
+      try { child.kill() } catch { /* ignore */ }
+      finish({ ok: false, code: 'TIMEOUT', message: 'CoreLocationCLI timed out' })
+    }, 12000)
+  })
+}
+
 const httpsGetJson = (url) => {
   return new Promise((resolve) => {
     const https = require('https')
     const req = https.get(url, { headers: { 'User-Agent': 'LocWarp-Electron' }, timeout: 6000 }, (res) => {
-      if (res.statusCode !== 200) {
-        res.resume()
-        return resolve(null)
-      }
+      if (res.statusCode !== 200) { res.resume(); return resolve(null) }
       let chunks = []
       res.on('data', (c) => chunks.push(c))
       res.on('end', () => {
@@ -54,12 +79,10 @@ const httpsGetJson = (url) => {
 }
 
 const ipFallback = async () => {
-  // ipwho.is — no key, no signup, HTTPS, returns latitude/longitude in JSON.
   const a = await httpsGetJson('https://ipwho.is/')
   if (a && typeof a.latitude === 'number' && typeof a.longitude === 'number') {
     return { ok: true, lat: a.latitude, lng: a.longitude, accuracy: 5000, via: 'ipwho.is' }
   }
-  // ipapi.co — backup, also no key.
   const b = await httpsGetJson('https://ipapi.co/json/')
   if (b && b.latitude != null && b.longitude != null) {
     const lat = parseFloat(b.latitude); const lng = parseFloat(b.longitude)
@@ -67,7 +90,6 @@ const ipFallback = async () => {
       return { ok: true, lat, lng, accuracy: 5000, via: 'ipapi.co' }
     }
   }
-  // freeipapi.com — last resort.
   const c = await httpsGetJson('https://freeipapi.com/api/json/')
   if (c && c.latitude != null && c.longitude != null) {
     const lat = parseFloat(c.latitude); const lng = parseFloat(c.longitude)
@@ -78,74 +100,49 @@ const ipFallback = async () => {
   return null
 }
 
-const tryWindowsLocation = () => {
-  return new Promise((resolve) => {
-    let settled = false
-    const finish = (payload) => { if (!settled) { settled = true; resolve(payload) } }
-    const child = spawn(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', LOCATE_PS_SCRIPT],
-      { windowsHide: true },
-    )
-    let out = ''
-    child.stdout.on('data', (d) => { out += d.toString('utf8') })
-    child.stderr.on('data', (d) => console.error('[locate-pc] stderr:', d.toString('utf8')))
-    child.on('error', (e) => finish({ ok: false, code: 'SPAWN_FAILED', message: e.message }))
-    child.on('exit', () => {
-      const trimmed = out.trim()
-      if (trimmed.startsWith('OK,')) {
-        const parts = trimmed.split(',')
-        const lat = parseFloat(parts[1])
-        const lng = parseFloat(parts[2])
-        const acc = parseFloat(parts[3])
-        if (Number.isFinite(lat) && Number.isFinite(lng)) {
-          return finish({ ok: true, lat, lng, accuracy: Number.isFinite(acc) ? acc : 100 })
-        }
-      }
-      if (trimmed === 'DENIED') return finish({ ok: false, code: 'DENIED', message: 'Windows Location service is off or app access denied' })
-      if (trimmed.startsWith('NODATA')) return finish({ ok: false, code: 'NODATA', message: trimmed.slice(0, 200) })
-      if (trimmed.startsWith('ERROR,')) return finish({ ok: false, code: 'ERROR', message: trimmed.slice(6, 200) })
-      finish({ ok: false, code: 'UNKNOWN', message: trimmed.slice(0, 200) || 'no PowerShell output' })
-    })
-    setTimeout(() => {
-      try { child.kill() } catch { /* ignore */ }
-      finish({ ok: false, code: 'TIMEOUT', message: 'PowerShell timed out after 18s' })
-    }, 18000)
-  })
-}
-
 ipcMain.handle('locate-pc', async () => {
-  const win = await tryWindowsLocation()
-  if (win.ok) return { ...win, via: 'windows' }
-  if (win.code === 'DENIED') return win
-  // Windows Location returned NODATA / TIMEOUT / ERROR / UNKNOWN. Fall
-  // back to IP geolocation from the main process so the request is
-  // free of any renderer CORS / CSP restrictions.
+  const cli = await tryCoreLocationCLI()
+  if (cli.ok) return { ...cli, via: 'corelocation' }
   const ip = await ipFallback()
   if (ip) return ip
-  // Both layers failed — surface the original Windows error so the
-  // dialog can show the user something diagnostic instead of just
-  // "everything failed".
   return {
     ok: false,
     code: 'ALL_FAILED',
-    message: `Windows Location: ${win.code}${win.message ? ' (' + win.message + ')' : ''} | IP fallback: all 3 services unreachable`,
+    message: `CoreLocationCLI: ${cli.code}${cli.message ? ' (' + cli.message + ')' : ''} | IP fallback: all 3 services unreachable. Install CoreLocationCLI via 'brew install corelocationcli' for native positioning.`,
   }
 })
 
-// Strip the default "File Edit View Window Help" menubar — LocWarp has its
-// own in-window controls and the native menu only adds noise on Windows.
+// ── Desktop token bridge ────────────────────────────────────────────
+//
+// The backend persists a 64-hex token in ~/.locwarp/desktop_token. The
+// renderer fetches it via this IPC handler at bootstrap, then attaches
+// it to every HTTP request and the WebSocket handshake. This blocks
+// LAN attackers from reaching the device-control API while keeping the
+// phone-control feature reachable (phone routes have their own PIN).
+ipcMain.handle('get-desktop-token', async () => {
+  const tokenFile = path.join(os.homedir(), '.locwarp', 'desktop_token')
+  for (let i = 0; i < 40; i++) {
+    try {
+      const raw = fs.readFileSync(tokenFile, 'utf8').trim()
+      if (raw && /^[0-9a-fA-F]{32,}$/.test(raw)) return { ok: true, token: raw }
+    } catch (e) { /* file not yet written */ }
+    await new Promise((r) => setTimeout(r, 250))
+  }
+  return { ok: false, code: 'TOKEN_TIMEOUT', message: 'desktop_token not found after 10s' }
+})
+
 Menu.setApplicationMenu(null)
 
 let mainWindow
 let backendProc = null
 
 function resolveBackendExe() {
-  // In a packaged build, extraResources places files under process.resourcesPath
-  // (e.g.  .../resources/backend/locwarp-backend.exe).  In dev, we don't spawn;
-  // the developer runs `python main.py` manually.
+  // In a packaged build, extraResources places files under
+  // process.resourcesPath (.../Contents/Resources/backend/locwarp-backend
+  // on macOS). In dev we don't spawn — the developer runs `python3
+  // main.py` manually.
   if (app.isPackaged) {
-    return path.join(process.resourcesPath, 'backend', 'locwarp-backend.exe')
+    return path.join(process.resourcesPath, 'backend', 'locwarp-backend')
   }
   return null
 }
@@ -154,10 +151,10 @@ function startBackend() {
   const exe = resolveBackendExe()
   if (!exe) return
   console.log('[electron] spawning backend:', exe)
+  try { fs.chmodSync(exe, 0o755) } catch { /* read-only fs in DMG, ignore */ }
   backendProc = spawn(exe, [], {
     cwd: path.dirname(exe),
     stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: true,
   })
   backendProc.stdout.on('data', (d) => process.stdout.write(`[backend] ${d}`))
   backendProc.stderr.on('data', (d) => process.stderr.write(`[backend] ${d}`))
@@ -191,10 +188,7 @@ function waitForBackend(timeoutMs = 30000) {
 }
 
 async function createWindow() {
-  // OSM tile policy (https://operations.osmfoundation.org/policies/tiles/)
-  // requires an identifying User-Agent; Electron's default Chrome UA is
-  // blocked with HTTP 418. Rewrite the UA on requests to the OSM tile
-  // endpoints so we can use the 'Standard' (Mapnik) style for free.
+  // OSM tile policy requires an identifying User-Agent.
   try {
     const { session } = require('electron')
     const OSM_HOSTS = [
@@ -212,7 +206,7 @@ async function createWindow() {
         const u = new URL(details.url)
         if (OSM_HOSTS.includes(u.hostname)) {
           details.requestHeaders['User-Agent'] =
-            'LocWarp/0.1.49 (+https://github.com/keezxc1223/locwarp)'
+            'LocWarp/0.3.0 (+https://github.com/keezxc1223/locwarp)'
           details.requestHeaders['Referer'] = 'https://github.com/keezxc1223/locwarp'
         }
       } catch {}
@@ -226,21 +220,18 @@ async function createWindow() {
     minWidth: 900,
     minHeight: 600,
     title: 'LocWarp',
-    // Match the app's dark theme so the initial frame isn't white while
-    // the renderer attaches — previously caused a jarring white flash.
     backgroundColor: '#0f1117',
     show: false,
+    titleBarStyle: 'hiddenInset',  // macOS native traffic-light buttons inset
+    trafficLightPosition: { x: 12, y: 14 },
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
       preload: path.join(__dirname, 'preload.js'),
     },
   })
-  // Show the window once the first frame is painted. Combined with
-  // backgroundColor above, this eliminates the blank/white boot state.
   mainWindow.once('ready-to-show', () => { mainWindow.show() })
 
-  // Open target="_blank" / external links in the user's default browser
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('http://') || url.startsWith('https://')) {
       shell.openExternal(url)
@@ -253,10 +244,6 @@ async function createWindow() {
   if (isDev) {
     mainWindow.loadURL('http://localhost:5173')
   } else {
-    // Spawn the backend in parallel and load the UI immediately. The
-    // renderer already has fetch-with-retry so it rides out the backend
-    // startup race — no need to block loadFile on waitForBackend() and
-    // stare at a blank window for seconds.
     startBackend()
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'))
   }

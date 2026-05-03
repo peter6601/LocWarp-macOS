@@ -2,9 +2,12 @@ import asyncio
 import json
 import logging
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
 
 from models.schemas import JoystickInput
+from services.desktop_auth import check_token
+
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
 router = APIRouter(tags=["websocket"])
 logger = logging.getLogger(__name__)
@@ -28,6 +31,17 @@ async def broadcast(event_type: str, data: dict):
 
 @router.websocket("/ws/status")
 async def websocket_endpoint(ws: WebSocket):
+    # LAN clients must present the desktop token via `?t=` query param.
+    # Loopback clients (the desktop UI on the same Mac) are accepted
+    # without a token to mirror the HTTP middleware policy.
+    client_host = ws.client.host if ws.client else ""
+    if client_host not in _LOOPBACK_HOSTS:
+        token = ws.query_params.get("t") or ws.headers.get("x-locwarp-desktop-token")
+        if not check_token(token):
+            await ws.close(code=status.WS_1008_POLICY_VIOLATION)
+            logger.warning("Rejected WebSocket from %s: bad/missing token", client_host)
+            return
+
     await ws.accept()
     _connections.append(ws)
     logger.info("WebSocket client connected (%d total)", len(_connections))
