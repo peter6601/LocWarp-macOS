@@ -11,29 +11,9 @@
   <a href="https://lin.ee/UwdCrmf" target="_blank">
     <img src="https://img.shields.io/badge/LINE-Add%20Friend-06C755?style=for-the-badge&logo=line&logoColor=white" alt="LINE" height="40">
   </a>
-  &nbsp;&nbsp;
-  <a href="#usdt-tip-jar-trc-20--tron-network" target="_blank">
-    <img src="https://img.shields.io/badge/USDT-TRC--20-26A17B?style=for-the-badge&logo=tether&logoColor=white" alt="USDT" height="40">
-  </a>
 </p>
 
-> Questions or feedback? [Reach me on LINE](https://lin.ee/UwdCrmf).  
-> Want to support development? Send USDT to the address below.
-
-### USDT tip jar (TRC-20 / TRON network)
-
-**Wallet address**
-
-```
-TB1i7pEcifAeh8oDLLZFqiRVrpUaZmmDAn
-```
-
-**TRC-20 (TRON network) only**
-
-<p>
-  <img src="docs/donate-usdt-tron-qr.png" alt="USDT TRC-20 QR" width="260">
-</p>
-
+> Questions or feedback? [Reach me on LINE](https://lin.ee/UwdCrmf).
 
 > ### Project Nature
 >
